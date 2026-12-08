@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import os from 'os';
 import net from 'net';
+import tls from 'tls';
 import http from 'http';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -410,8 +411,125 @@ async function writeServers(servers) {
   }
 }
 
-// Helper: Check status of a single server
+// ==========================================================================
+// Uptime-Kuma-Monitoring-Erweiterung: Heartbeats, Retry-Schutz, Pause & SSL
+// ==========================================================================
+const MAX_HEARTBEATS = 45;
+const SSL_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // Alle 6 Stunden SSL-Ablauf prüfen
+const activeMaintenanceMap = new Map(); // serverId -> timestampMs (Auto-Pause bei Container-Updates)
+
+function isServerInAutoMaintenance(serverId) {
+  const until = activeMaintenanceMap.get(serverId);
+  if (!until) return false;
+  if (Date.now() > until) {
+    activeMaintenanceMap.delete(serverId);
+    return false;
+  }
+  return true;
+}
+
+function checkSslDaysRemaining(rawUrl) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'https:') return resolve(null);
+      const host = u.hostname;
+      const port = u.port ? parseInt(u.port, 10) : 443;
+
+      const socket = tls.connect(
+        {
+          host,
+          port,
+          servername: net.isIP(host) ? undefined : host,
+          rejectUnauthorized: false,
+          timeout: 5000
+        },
+        () => {
+          try {
+            const cert = socket.getPeerCertificate();
+            socket.end();
+            if (cert && cert.valid_to) {
+              const expiryMs = new Date(cert.valid_to).getTime();
+              if (!Number.isNaN(expiryMs)) {
+                const daysLeft = Math.floor((expiryMs - Date.now()) / (1000 * 60 * 60 * 24));
+                return resolve(daysLeft);
+              }
+            }
+            resolve(null);
+          } catch {
+            socket.destroy();
+            resolve(null);
+          }
+        }
+      );
+
+      socket.on('timeout', () => {
+        socket.destroy();
+        resolve(null);
+      });
+      socket.on('error', () => {
+        socket.destroy();
+        resolve(null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function recordHeartbeat(server, statusStr, latencyMs) {
+  const prevBeats = Array.isArray(server.heartbeats) ? server.heartbeats : [];
+  // s: 1 = online, 0 = offline, 2 = paused/maintenance
+  const sCode = statusStr === 'online' ? 1 : (statusStr === 'paused' ? 2 : 0);
+  const entry = {
+    t: Date.now(),
+    s: sCode,
+    l: statusStr === 'online' && typeof latencyMs === 'number' ? latencyMs : null
+  };
+
+  const heartbeats = [...prevBeats, entry].slice(-MAX_HEARTBEATS);
+  server.heartbeats = heartbeats;
+
+  // Uptime-% über alle aktiven (nicht pausierten) Heartbeats berechnen
+  const activeBeats = heartbeats.filter(b => b.s === 1 || b.s === 0);
+  if (activeBeats.length > 0) {
+    const upCount = activeBeats.filter(b => b.s === 1).length;
+    server.uptimePercent = Math.round((upCount / activeBeats.length) * 1000) / 10;
+  } else if (typeof server.uptimePercent !== 'number') {
+    server.uptimePercent = 100;
+  }
+
+  // Durchschnitts-Latenz über die letzten Online-Messpunkte berechnen
+  const latencyBeats = heartbeats.filter(b => b.s === 1 && typeof b.l === 'number');
+  if (latencyBeats.length > 0) {
+    const sum = latencyBeats.reduce((acc, b) => acc + b.l, 0);
+    server.avgLatency = Math.round(sum / latencyBeats.length);
+  }
+}
+
+function formatDowntimeDuration(downSinceIso) {
+  if (!downSinceIso) return '';
+  const diffSec = Math.max(1, Math.round((Date.now() - new Date(downSinceIso).getTime()) / 1000));
+  if (diffSec < 60) return `${diffSec} Sek.`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins} Min. ${secs} Sek.` : `${mins} Min.`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours} Std. ${remMins} Min.`;
+}
+
+// Helper: Check status of a single server (10s Timeout + 1 Retry gegen kurze Cloud-/Sync-Spitzen)
 async function checkServerStatus(server) {
+  // Wenn der Server manuell pausiert ist -> keinen Netzwerk-Request ausführen
+  if (server.paused === true) {
+    server.status = 'paused';
+    server.latency = null;
+    server.lastChecked = new Date().toISOString();
+    recordHeartbeat(server, 'paused', null);
+    return server;
+  }
+
   let url = server.url.trim();
   
   // URL bereinigen und Protokoll sicherstellen
@@ -419,59 +537,88 @@ async function checkServerStatus(server) {
     url = 'http://' + url;
   }
 
-  const start = performance.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000); // 4 Sekunden Timeout
+  const maxAttempts = 2;
+  const timeoutMs = 10000; // 10 Sekunden Timeout
 
-  try {
-    let response;
-    let htmlText = '';
-    const needsHtml = !server.favicon;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const start = performance.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-    if (needsHtml) {
-      // GET-Request machen, um das HTML für das Favicon auszulesen
-      response = await fetch(url, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0 (Homeserver-Monitor)' }
-      });
-      htmlText = await response.text();
-    } else {
-      // HEAD-Request versuchen (schneller)
-      try {
-        response = await fetch(url, {
-          method: 'HEAD',
-          signal: controller.signal,
-          headers: { 'User-Agent': 'Mozilla/5.0 (Homeserver-Monitor)' }
-        });
-      } catch (headError) {
-        if (controller.signal.aborted) throw headError;
+    try {
+      let response;
+      let htmlText = '';
+      const needsHtml = !server.favicon;
+
+      if (needsHtml) {
+        // GET-Request machen, um das HTML für das Favicon auszulesen
         response = await fetch(url, {
           method: 'GET',
           signal: controller.signal,
           headers: { 'User-Agent': 'Mozilla/5.0 (Homeserver-Monitor)' }
         });
         htmlText = await response.text();
+      } else {
+        // HEAD-Request versuchen (schneller)
+        try {
+          response = await fetch(url, {
+            method: 'HEAD',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Homeserver-Monitor)' }
+          });
+        } catch (headError) {
+          if (controller.signal.aborted) throw headError;
+          response = await fetch(url, {
+            method: 'GET',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Homeserver-Monitor)' }
+          });
+          htmlText = await response.text();
+        }
+      }
+
+      const end = performance.now();
+      const latency = Math.round(end - start);
+
+      server.status = 'online';
+      server.latency = latency;
+
+      if (needsHtml && htmlText) {
+        server.favicon = extractFavicon(htmlText, url);
+      }
+      clearTimeout(timeoutId);
+      break;
+    } catch (error) {
+      clearTimeout(timeoutId);
+      if (attempt < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+      } else {
+        // Falls gerade ein Container-Update oder Rollback läuft: Nicht als Offline werten!
+        if (isServerInAutoMaintenance(server.id)) {
+          server.status = 'paused';
+          server.latency = null;
+        } else {
+          server.status = 'offline';
+          server.latency = null;
+        }
       }
     }
-
-    const end = performance.now();
-    const latency = Math.round(end - start);
-
-    server.status = 'online';
-    server.latency = latency;
-
-    if (needsHtml && htmlText) {
-      server.favicon = extractFavicon(htmlText, url);
-    }
-  } catch (error) {
-    server.status = 'offline';
-    server.latency = null;
-  } finally {
-    clearTimeout(timeoutId);
-    server.lastChecked = new Date().toISOString();
   }
 
+  // Optional: SSL-Zertifikats-Restlaufzeit bei HTTPS-Diensten prüfen (alle 6h gecacht)
+  if (/^https:\/\//i.test(url)) {
+    const lastSslCheck = server.sslCheckedAt ? new Date(server.sslCheckedAt).getTime() : 0;
+    if (!lastSslCheck || (Date.now() - lastSslCheck) > SSL_CHECK_INTERVAL_MS || server.sslDaysLeft === undefined) {
+      const daysLeft = await checkSslDaysRemaining(url);
+      server.sslDaysLeft = daysLeft;
+      server.sslCheckedAt = new Date().toISOString();
+    }
+  } else {
+    server.sslDaysLeft = null;
+  }
+
+  server.lastChecked = new Date().toISOString();
+  recordHeartbeat(server, server.status, server.latency);
   return server;
 }
 
@@ -481,36 +628,53 @@ async function checkAllServers() {
   
   // Bisherige Server-Zustände auslesen
   const oldServers = await readServers();
-  const oldStatusMap = new Map(oldServers.map(s => [s.id, s.status]));
 
   // Checks durchführen
   const updatedServers = await Promise.all(
     oldServers.map(server => checkServerStatus(server))
   );
 
-  // Statusänderungen prüfen und melden
+  // Statusänderungen mit Uptime-Kuma-Retry-Logik (Entprellung) prüfen und melden
   const settings = await readSettings();
-  if (settings.telegram && settings.telegram.enabled) {
-    for (const server of updatedServers) {
-      const oldStatus = oldStatusMap.get(server.id);
+  const telegramEnabled = Boolean(settings.telegram && settings.telegram.enabled);
 
-      // Wechsel von online -> offline (Ausfall)
-      if (oldStatus === 'online' && server.status === 'offline') {
-        const timeString = new Date().toLocaleTimeString('de-DE');
-        const message = `⚠️ *Homeserver Ausfall!*\n\nDer Server *${server.name}* (${server.url}) ist offline gegangen.\n🕒 Zeit: ${timeString}`;
-        sendTelegramMessage(message).then(success => {
-          if (success) {
-            console.log(`[Telegram] Ausfall-Warnung für "${server.name}" gesendet.`);
-          } else {
-            console.warn(`[Telegram] Senden der Warnung für "${server.name}" fehlgeschlagen.`);
-          }
-        });
+  for (const server of updatedServers) {
+    if (server.paused === true || isServerInAutoMaintenance(server.id)) {
+      continue;
+    }
+
+    if (server.status === 'offline') {
+      server.consecutiveFailures = (server.consecutiveFailures || 0) + 1;
+      if (server.consecutiveFailures === 1 && !server.downSince) {
+        server.downSince = new Date().toISOString();
       }
 
-      // Wechsel von offline -> online (Entwarnung)
-      if (oldStatus === 'offline' && server.status === 'online') {
+      // Erst beim 2. aufeinanderfolgenden fehlgeschlagenen Prüfzyklus Telegram-Alarm senden (verhindert Fehlalarme)
+      if (server.consecutiveFailures >= 2 && !server.alertedDown) {
+        server.alertedDown = true;
+        if (telegramEnabled) {
+          const timeString = new Date().toLocaleTimeString('de-DE');
+          const message = `⚠️ *Homeserver Ausfall bestätigt!*\n\nDer Server *${server.name}* (${server.url}) ist nach mehreren Prüfversuchen nicht erreichbar.\n🕒 Zeit: ${timeString}`;
+          sendTelegramMessage(message).then(success => {
+            if (success) {
+              console.log(`[Telegram] Ausfall-Warnung für "${server.name}" gesendet.`);
+            } else {
+              console.warn(`[Telegram] Senden der Warnung für "${server.name}" fehlgeschlagen.`);
+            }
+          });
+        }
+      }
+    } else if (server.status === 'online') {
+      const wasAlertedDown = Boolean(server.alertedDown);
+      const downDurationText = formatDowntimeDuration(server.downSince);
+      server.consecutiveFailures = 0;
+      server.alertedDown = false;
+      server.downSince = null;
+
+      if (wasAlertedDown && telegramEnabled) {
         const timeString = new Date().toLocaleTimeString('de-DE');
-        const message = `✅ *Homeserver wieder online!*\n\nDer Server *${server.name}* (${server.url}) ist wieder erreichbar.\n🕒 Zeit: ${timeString}\n⚡ Latenz: ${server.latency} ms`;
+        const durationLine = downDurationText ? `\n⏱️ Ausfalldauer: ${downDurationText}` : '';
+        const message = `✅ *Homeserver wieder online!*\n\nDer Server *${server.name}* (${server.url}) ist wieder erreichbar.\n🕒 Zeit: ${timeString}\n⚡ Latenz: ${server.latency} ms${durationLine}`;
         sendTelegramMessage(message).then(success => {
           if (success) {
             console.log(`[Telegram] Entwarnung für "${server.name}" gesendet.`);
@@ -528,10 +692,18 @@ async function checkAllServers() {
     if (!checked) return s;
     return {
       ...s,
-      status: checked.status,
-      latency: checked.latency,
+      status: s.paused ? 'paused' : checked.status,
+      latency: s.paused ? null : checked.latency,
       lastChecked: checked.lastChecked,
-      favicon: checked.favicon || s.favicon
+      favicon: checked.favicon || s.favicon,
+      heartbeats: checked.heartbeats || s.heartbeats || [],
+      uptimePercent: checked.uptimePercent ?? s.uptimePercent ?? 100,
+      avgLatency: checked.avgLatency ?? s.avgLatency ?? null,
+      sslDaysLeft: checked.sslDaysLeft !== undefined ? checked.sslDaysLeft : s.sslDaysLeft,
+      sslCheckedAt: checked.sslCheckedAt || s.sslCheckedAt || null,
+      consecutiveFailures: checked.consecutiveFailures ?? 0,
+      alertedDown: checked.alertedDown ?? false,
+      downSince: checked.downSince ?? null
     };
   });
 
@@ -1197,6 +1369,9 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
       return res.status(404).json({ error: 'Kein passender Docker-Container für diesen Server gefunden.' });
     }
 
+    // Automatische Wartungspause für Status-Alarme während des Container-Updates aktivieren (3 Min.)
+    activeMaintenanceMap.set(id, Date.now() + 3 * 60 * 1000);
+
     // Aktuellste GitHub-Release-Version abrufen, damit installedVersion und lastKnownRelease exakt übereinstimmen
     let latestGithubVersion = server.lastKnownRelease || null;
     const matchedRepo = matchGithubRepo(server.name);
@@ -1281,6 +1456,7 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
     targetServer.lastUpdatedAt = new Date().toISOString();
 
     await writeServers(freshServers);
+    setTimeout(() => activeMaintenanceMap.delete(id), 15000);
     console.log(`[ContainerUpdate] Update für "${cleanName}" auf Version "${targetServer.installedVersion}" erfolgreich abgeschlossen!`);
 
     res.json({
@@ -1292,6 +1468,7 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
       rollbackSavedAt: targetServer.rollbackSavedAt
     });
   } catch (error) {
+    activeMaintenanceMap.delete(id);
     console.error(`[ContainerUpdate] Fehler beim Update von Server ${id}:`, error);
     res.status(500).json({ error: error.message || 'Fehler beim Aktualisieren des Containers.' });
   }
@@ -1323,6 +1500,9 @@ app.post('/api/servers/:id/rollback-container', async (req, res) => {
     if (!matchedContainer) {
       return res.status(404).json({ error: 'Laufender Container für das Rollback wurde nicht gefunden.' });
     }
+
+    // Automatische Wartungspause für Status-Alarme während des Rollbacks aktivieren (3 Min.)
+    activeMaintenanceMap.set(id, Date.now() + 3 * 60 * 1000);
 
     const rollbackSource = server.rollbackImageTag || server.rollbackImageId;
 
@@ -1359,6 +1539,7 @@ app.post('/api/servers/:id/rollback-container', async (req, res) => {
     targetServer.installedVersion = targetServer.rollbackVersion || 'Vorherige Version';
     targetServer.lastRolledBackAt = new Date().toISOString();
     await writeServers(freshServers);
+    setTimeout(() => activeMaintenanceMap.delete(id), 15000);
 
     console.log(`[ContainerRollback] Rollback für "${matchedContainer.containerName}" erfolgreich abgeschlossen!`);
     res.json({
@@ -1367,6 +1548,7 @@ app.post('/api/servers/:id/rollback-container', async (req, res) => {
       restoredVersion: targetServer.installedVersion
     });
   } catch (error) {
+    activeMaintenanceMap.delete(id);
     console.error(`[ContainerRollback] Fehler beim Rollback von Server ${id}:`, error);
     res.status(500).json({ error: error.message || 'Fehler beim Zurücksetzen auf die vorherige Version.' });
   }
@@ -1498,13 +1680,45 @@ app.put('/api/servers/:id', async (req, res) => {
   if (req.body.ignoreUpdates !== undefined) {
     servers[serverIndex].ignoreUpdates = !!req.body.ignoreUpdates;
   }
-  servers[serverIndex].status = 'checking';
+  if (req.body.paused !== undefined) {
+    servers[serverIndex].paused = !!req.body.paused;
+  }
+  servers[serverIndex].status = servers[serverIndex].paused ? 'paused' : 'checking';
 
   // Neu prüfen
   await checkServerStatus(servers[serverIndex]);
 
   await writeServers(servers);
   res.json(servers[serverIndex]);
+});
+
+// API: Überwachung für einen Server pausieren / fortsetzen (Wartungsmodus)
+app.post('/api/servers/:id/pause', async (req, res) => {
+  const { id } = req.params;
+  const servers = await readServers();
+  const serverIndex = servers.findIndex(s => s.id === id);
+
+  if (serverIndex === -1) {
+    return res.status(404).json({ error: 'Server nicht gefunden.' });
+  }
+
+  const srv = servers[serverIndex];
+  srv.paused = req.body.paused !== undefined ? !!req.body.paused : !srv.paused;
+
+  if (srv.paused) {
+    srv.status = 'paused';
+    srv.latency = null;
+    srv.consecutiveFailures = 0;
+    srv.alertedDown = false;
+    srv.downSince = null;
+    recordHeartbeat(srv, 'paused', null);
+  } else {
+    srv.status = 'checking';
+    await checkServerStatus(srv);
+  }
+
+  await writeServers(servers);
+  res.json(srv);
 });
 
 // API: Server löschen

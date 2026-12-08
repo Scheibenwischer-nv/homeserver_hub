@@ -27,11 +27,14 @@ const TRANSLATIONS = {
     // Status & Cards
     status_online: "Online",
     status_offline: "Offline",
+    status_paused: "Pausiert",
     status_checking: "Prüft...",
     status_never: "Nie",
     status_no_response: "Keine Antwort",
     tooltip_favorite_add: "Als Favorit markieren",
     tooltip_favorite_remove: "Als Favorit entfernen",
+    tooltip_pause: "Überwachung pausieren (Wartungsmodus)",
+    tooltip_resume: "Überwachung fortsetzen",
     tooltip_edit: "Bearbeiten",
     tooltip_delete: "Löschen",
     favorites_title: "Favoriten",
@@ -223,11 +226,14 @@ const TRANSLATIONS = {
     // Status & Cards
     status_online: "Online",
     status_offline: "Offline",
+    status_paused: "Paused",
     status_checking: "Checking...",
     status_never: "Never",
     status_no_response: "No response",
     tooltip_favorite_add: "Mark as favorite",
     tooltip_favorite_remove: "Remove from favorites",
+    tooltip_pause: "Pause monitoring (Maintenance mode)",
+    tooltip_resume: "Resume monitoring",
     tooltip_edit: "Edit",
     tooltip_delete: "Delete",
     favorites_title: "Favorites",
@@ -820,8 +826,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function createServerCard(server) {
+    const isPaused = server.paused === true || server.status === 'paused';
+    const effectiveStatus = isPaused ? 'paused' : (server.status || 'checking');
     const card = document.createElement('a');
-    card.className = `server-card status-${server.status}`;
+    card.className = `server-card status-${effectiveStatus}`;
     
     // Protokoll-Check für den Link, falls in alten Daten kein http/https definiert war
     let cardUrl = server.url || '';
@@ -832,22 +840,37 @@ document.addEventListener('DOMContentLoaded', () => {
     card.target = '_blank';
     card.rel = 'noopener noreferrer';
     
+    const locale = currentLang === 'de' ? 'de-DE' : 'en-US';
     let timeString = translate('status_never');
     if (server.lastChecked) {
-      const locale = currentLang === 'de' ? 'de-DE' : 'en-US';
       timeString = new Date(server.lastChecked).toLocaleTimeString(locale);
     }
 
     let latencyHtml = `<span class="text-dimmed">${translate('status_no_response')}</span>`;
-    if (server.status === 'online' && server.latency !== null) {
+    if (effectiveStatus === 'paused') {
+      latencyHtml = `<i class="fa-solid fa-pause"></i> <span class="text-dimmed">${translate('status_paused')}</span>`;
+    } else if (effectiveStatus === 'online' && server.latency !== null) {
       const latencyClass = server.latency > 200 ? 'latency-high' : '';
-      latencyHtml = `<i class="fa-solid fa-gauge-high ${latencyClass}"></i> <span class="${latencyClass}">${server.latency} ms</span>`;
-    } else if (server.status === 'checking') {
+      const avgHint = (typeof server.avgLatency === 'number' && server.avgLatency > 0)
+        ? ` <span class="avg-latency-hint" title="Durchschnittslatenz">(Ø ${server.avgLatency} ms)</span>`
+        : '';
+      latencyHtml = `<i class="fa-solid fa-gauge-high ${latencyClass}"></i> <span class="${latencyClass}">${server.latency} ms</span>${avgHint}`;
+    } else if (effectiveStatus === 'checking') {
       latencyHtml = `<i class="fa-solid fa-spinner fa-spin"></i> ${translate('status_checking')}`;
     }
 
-    const statusText = server.status === 'online' ? translate('status_online') : (server.status === 'checking' ? translate('status_checking') : translate('status_offline'));
-    const statusBadgeClass = server.status === 'online' ? 'status-online-badge' : (server.status === 'checking' ? 'status-checking-badge' : 'status-offline-badge');
+    let statusText = translate('status_offline');
+    let statusBadgeClass = 'status-offline-badge';
+    if (effectiveStatus === 'online') {
+      statusText = translate('status_online');
+      statusBadgeClass = 'status-online-badge';
+    } else if (effectiveStatus === 'paused') {
+      statusText = translate('status_paused');
+      statusBadgeClass = 'status-paused-badge';
+    } else if (effectiveStatus === 'checking') {
+      statusText = translate('status_checking');
+      statusBadgeClass = 'status-checking-badge';
+    }
     
     const categoryIcon = getCategoryIcon(server.category);
     const categoryColor = getCategoryColor(server.category);
@@ -889,14 +912,54 @@ document.addEventListener('DOMContentLoaded', () => {
       `;
     }
 
+    // Uptime-Kuma-Heartbeat-Leiste (30 Segmente) & Uptime-% berechnen
+    const BAR_SLOTS = 30;
+    const rawBeats = Array.isArray(server.heartbeats) ? server.heartbeats.slice(-BAR_SLOTS) : [];
+    const emptySlotsCount = Math.max(0, BAR_SLOTS - rawBeats.length);
+    let barsHtml = '';
+
+    for (let i = 0; i < emptySlotsCount; i++) {
+      barsHtml += `<span class="hb-pill hb-empty"></span>`;
+    }
+    for (const beat of rawBeats) {
+      const bTime = beat.t ? new Date(beat.t).toLocaleTimeString(locale) : '';
+      let bClass = 'hb-up';
+      let bLabel = `${bTime} • Online${typeof beat.l === 'number' ? ` (${beat.l} ms)` : ''}`;
+      if (beat.s === 0) {
+        bClass = 'hb-down';
+        bLabel = `${bTime} • Offline`;
+      } else if (beat.s === 2) {
+        bClass = 'hb-paused';
+        bLabel = `${bTime} • ${translate('status_paused')}`;
+      }
+      barsHtml += `<span class="hb-pill ${bClass}" title="${escapeHTML(bLabel)}"></span>`;
+    }
+
+    const uptimeVal = typeof server.uptimePercent === 'number' ? server.uptimePercent : (effectiveStatus === 'offline' ? 0 : 100);
+    const uptimeBadgeClass = uptimeVal >= 99 ? 'uptime-good' : (uptimeVal >= 90 ? 'uptime-warn' : 'uptime-bad');
+    const uptimeFormatted = `${uptimeVal % 1 === 0 ? uptimeVal : uptimeVal.toFixed(1)}%`;
+
+    // Optionales SSL-Zertifikats-Badge für HTTPS-Dienste
+    let sslBadgeHtml = '';
+    if (typeof server.sslDaysLeft === 'number') {
+      const sslWarnClass = server.sslDaysLeft <= 7 ? 'ssl-critical' : (server.sslDaysLeft <= 21 ? 'ssl-warn' : 'ssl-ok');
+      sslBadgeHtml = `<div class="server-ssl-badge ${sslWarnClass}" title="SSL-Zertifikat gültig für weitere ${server.sslDaysLeft} Tage">
+        <i class="fa-solid fa-lock"></i> <span>${server.sslDaysLeft}d</span>
+      </div>`;
+    }
+
     const isFav = server.favorite === true;
     const favTitle = isFav ? translate('tooltip_favorite_remove') : translate('tooltip_favorite_add');
+    const pauseTitle = isPaused ? translate('tooltip_resume') : translate('tooltip_pause');
     const editTitle = translate('tooltip_edit');
     const deleteTitle = translate('tooltip_delete');
     
     card.innerHTML = `
       <!-- Actions -->
       <div class="card-actions">
+        <button type="button" class="btn-icon pause-btn ${isPaused ? 'is-paused' : ''}" title="${pauseTitle}" data-id="${server.id}">
+          <i class="fa-solid ${isPaused ? 'fa-play' : 'fa-pause'}"></i>
+        </button>
         <button type="button" class="btn-icon favorite-btn ${isFav ? 'is-favorite' : ''}" title="${favTitle}" data-id="${server.id}">
           <i class="${isFav ? 'fa-solid' : 'fa-regular'} fa-star"></i>
         </button>
@@ -913,7 +976,7 @@ document.addEventListener('DOMContentLoaded', () => {
           ${iconHTML} <span style="margin-left: 4px; color: ${categoryColor}; font-weight: 600;">${server.category}</span>
         </span>
         <span class="status-badge ${statusBadgeClass}">
-          <span class="indicator-dot ${server.status}-dot"></span> ${statusText}
+          <span class="indicator-dot ${effectiveStatus}-dot"></span> ${statusText}
         </span>
       </div>
 
@@ -925,20 +988,35 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
       </div>
 
+      <div class="uptime-bar-row">
+        <div class="heartbeat-strip">
+          ${barsHtml}
+        </div>
+        <span class="uptime-percent-pill ${uptimeBadgeClass}" title="Verfügbarkeit (letzte Messungen)">${uptimeFormatted}</span>
+      </div>
+
       <div class="card-details">
         <div class="server-latency">
           ${latencyHtml}
         </div>
-        <div class="server-last-checked">
+        ${sslBadgeHtml}
+        <div class="server-last-checked" style="margin-left: auto;">
           <i class="fa-solid fa-clock"></i> <span>${timeString}</span>
         </div>
       </div>
     `;
 
     // Event Listener für Buttons auf der Kachel hinzufügen
+    const pauseBtn = card.querySelector('.pause-btn');
     const editBtn = card.querySelector('.edit-btn');
     const deleteBtn = card.querySelector('.delete-btn');
     const favBtn = card.querySelector('.favorite-btn');
+
+    pauseBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePauseHandler(server.id);
+    });
 
     favBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -1120,8 +1198,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const originalContent = btnRefresh.innerHTML;
     btnRefresh.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${translate('status_checking')}`;
     
-    // Status in der UI temporär auf 'checking' setzen
-    servers = servers.map(s => ({ ...s, status: 'checking' }));
+    // Status in der UI temporär auf 'checking' setzen (pausierte Server bleiben pausiert)
+    servers = servers.map(s => ({ ...s, status: s.paused ? 'paused' : 'checking' }));
     renderServersList();
 
     try {
@@ -1151,6 +1229,31 @@ document.addEventListener('DOMContentLoaded', () => {
         alert(translate('alert_delete_server_error'));
         console.error(error);
       }
+    }
+  }
+
+  async function togglePauseHandler(id) {
+    const server = servers.find(s => s.id === id);
+    if (!server) return;
+
+    const nextPaused = !server.paused;
+    server.paused = nextPaused;
+    server.status = nextPaused ? 'paused' : 'checking';
+    renderServersList();
+
+    try {
+      const response = await fetch(`/api/servers/${id}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused: nextPaused })
+      });
+      if (!response.ok) throw new Error('Pause-Status konnte nicht gespeichert werden');
+      const savedServer = await response.json();
+      servers = servers.map(s => s.id === id ? savedServer : s);
+      renderServersList();
+    } catch (error) {
+      console.error(error);
+      await fetchServers();
     }
   }
 
