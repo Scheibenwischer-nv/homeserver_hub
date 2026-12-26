@@ -16,6 +16,12 @@ const TRANSLATIONS = {
     btn_refresh: "Jetzt prüfen",
     tooltip_updates: "Auf neue Software-Updates prüfen",
     btn_updates: "Updates prüfen",
+    tooltip_backups: "3-2-1 Backup-Status & 10-Tage-Historie öffnen",
+    btn_backups: "Backups",
+    backups_back_btn: "Zurück zum Dashboard",
+    backups_page_title: "3-2-1 Backup-Center & 10-Tage-Übersicht",
+    backups_page_subtitle: "Visuelle Überwachung aller Backups auf Server .97, OMV .251, Home Assistant (.204) & Strato Cloud VPS",
+    backups_refresh_btn: "Backups aktualisieren",
     tooltip_settings: "Kategorien verwalten",
     btn_settings: "Einstellungen",
     tooltip_help: "Hilfe & Anleitung anzeigen",
@@ -215,6 +221,12 @@ const TRANSLATIONS = {
     btn_refresh: "Check Now",
     tooltip_updates: "Check for new software updates",
     btn_updates: "Check Updates",
+    tooltip_backups: "Open 3-2-1 Backup Status & 10-Day History",
+    btn_backups: "Backups",
+    backups_back_btn: "Back to Dashboard",
+    backups_page_title: "3-2-1 Backup Center & 10-Day History",
+    backups_page_subtitle: "Visual monitoring of all backups across Server .97, OMV .251, Home Assistant (.204) & Strato Cloud VPS",
+    backups_refresh_btn: "Refresh Backups",
     tooltip_settings: "Manage categories",
     btn_settings: "Settings",
     tooltip_help: "Show Help & Instructions",
@@ -2216,6 +2228,533 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ==========================================================================
+  // 5b. 3-2-1 Backup-Center & 10-Tage-Übersicht (Unterseite)
+  // ==========================================================================
+  const btnHeaderBackups = document.getElementById('btn-header-backups');
+  const backupsView = document.getElementById('backups-view');
+  const btnBackDashboard = document.getElementById('btn-back-dashboard');
+  const btnRefreshBackups = document.getElementById('btn-refresh-backups');
+  const backupsContentArea = document.getElementById('backups-content-area');
+  const backupsGeneratedAt = document.getElementById('backups-generated-at');
+  const logoAreaEl = document.querySelector('.logo-area');
+
+  let backupsDataCache = null;
+  let activeBackupSystemFilter = 'all';
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return '–';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    const val = bytes / Math.pow(1024, i);
+    return `${val >= 100 ? Math.round(val) : val.toFixed(i >= 3 ? 2 : 1)} ${units[i]}`;
+  }
+
+  function formatShortDayHeader(dateStr) {
+    try {
+      const [y, m, d] = dateStr.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      const locale = currentLang === 'de' ? 'de-DE' : 'en-US';
+      const weekday = dt.toLocaleDateString(locale, { weekday: 'short' }).replace('.', '');
+      return { weekday, dayMonth: `${String(d).padStart(2, '0')}.${String(m).padStart(2, '0')}.` };
+    } catch {
+      return { weekday: '', dayMonth: dateStr };
+    }
+  }
+
+  function formatDateTimeDE(isoStr) {
+    if (!isoStr) return '–';
+    try {
+      const dt = new Date(isoStr);
+      if (Number.isNaN(dt.getTime())) return isoStr;
+      const locale = currentLang === 'de' ? 'de-DE' : 'en-US';
+      return dt.toLocaleString(locale, {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch {
+      return isoStr;
+    }
+  }
+
+  function getSystemMeta(systemId) {
+    switch (systemId) {
+      case 'server-97':
+        return { icon: 'fa-server', color: '#8b5cf6', badge: '192.168.100.97', shortName: 'Server .97' };
+      case 'server-251':
+        return { icon: 'fa-hard-drive', color: '#06b6d4', badge: '192.168.100.251', shortName: 'OMV NAS .251' };
+      case 'home-assistant':
+        return { icon: 'fa-house-signal', color: '#3b82f6', badge: '192.168.100.204', shortName: 'Home Assistant' };
+      case 'strato-vps':
+        return { icon: 'fa-cloud', color: '#10b981', badge: '82.165.172.224', shortName: 'Strato Cloud VPS' };
+      default:
+        return { icon: 'fa-database', color: '#a78bfa', badge: '', shortName: systemId };
+    }
+  }
+
+  function showBackupsPage() {
+    if (!backupsView) return;
+    tilesGrid.style.display = 'none';
+    backupsView.style.display = 'block';
+    if (btnHeaderBackups) btnHeaderBackups.classList.add('active-subpage-btn');
+    if (window.location.hash !== '#backups') {
+      history.replaceState(null, '', '#backups');
+    }
+    fetchAndRenderBackups(false);
+  }
+
+  function showDashboardPage() {
+    if (!backupsView) return;
+    backupsView.style.display = 'none';
+    tilesGrid.style.display = '';
+    if (btnHeaderBackups) btnHeaderBackups.classList.remove('active-subpage-btn');
+    if (window.location.hash === '#backups') {
+      history.replaceState(null, '', window.location.pathname);
+    }
+  }
+
+  if (btnHeaderBackups) {
+    btnHeaderBackups.addEventListener('click', () => {
+      if (backupsView && backupsView.style.display !== 'none') {
+        showDashboardPage();
+      } else {
+        showBackupsPage();
+      }
+    });
+  }
+
+  if (btnBackDashboard) {
+    btnBackDashboard.addEventListener('click', () => showDashboardPage());
+  }
+
+  if (logoAreaEl) {
+    logoAreaEl.style.cursor = 'pointer';
+    logoAreaEl.addEventListener('click', () => showDashboardPage());
+  }
+
+  if (btnRefreshBackups) {
+    btnRefreshBackups.addEventListener('click', () => fetchAndRenderBackups(true));
+  }
+
+  window.addEventListener('hashchange', () => {
+    if (window.location.hash === '#backups') {
+      showBackupsPage();
+    } else {
+      showDashboardPage();
+    }
+  });
+
+  async function fetchAndRenderBackups(force = false) {
+    if (!backupsContentArea) return;
+    if (btnRefreshBackups) btnRefreshBackups.disabled = true;
+
+    if (!backupsDataCache || force) {
+      backupsContentArea.innerHTML = `
+        <div class="loading-state">
+          <i class="fa-solid fa-circle-notch fa-spin"></i>
+          <span>Prüfe Backup-Archive, Kopia-Snapshots &amp; Protokolle der letzten 10 Tage...</span>
+        </div>
+      `;
+    }
+
+    try {
+      const res = await fetch(force ? '/api/backups?force=1' : '/api/backups');
+      if (!res.ok) throw new Error('Fehler beim Laden der Backup-Daten');
+      backupsDataCache = await res.json();
+      renderBackupsSubpage(backupsDataCache);
+    } catch (err) {
+      console.error(err);
+      backupsContentArea.innerHTML = `
+        <div class="empty-state">
+          <i class="fa-solid fa-triangle-exclamation" style="color: var(--color-offline);"></i>
+          <p>Backup-Status konnte nicht abgerufen werden: ${escapeHTML(err.message || 'Unbekannter Fehler')}</p>
+          <button type="button" class="btn btn-primary" id="btn-retry-backups">
+            <i class="fa-solid fa-arrows-rotate"></i> Erneut versuchen
+          </button>
+        </div>
+      `;
+      document.getElementById('btn-retry-backups')?.addEventListener('click', () => fetchAndRenderBackups(true));
+    } finally {
+      if (btnRefreshBackups) btnRefreshBackups.disabled = false;
+    }
+  }
+
+  function renderBackupsSubpage(data) {
+    if (!backupsContentArea || !data) return;
+
+    if (backupsGeneratedAt && data.generatedAt) {
+      backupsGeneratedAt.textContent = `Stand: ${formatDateTimeDE(data.generatedAt)}`;
+    }
+
+    const summary = data.summary || {};
+    const days = Array.isArray(data.days) ? data.days : [];
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    const disks = Array.isArray(data.disks) ? data.disks : [];
+    const recentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
+
+    const filteredJobs = activeBackupSystemFilter === 'all'
+      ? jobs
+      : jobs.filter(j => j.systemId === activeBackupSystemFilter);
+
+    const filteredRuns = activeBackupSystemFilter === 'all'
+      ? recentRuns
+      : recentRuns.filter(r => r.systemId === activeBackupSystemFilter);
+
+    const countBySystem = (sysId) => jobs.filter(j => j.systemId === sysId).length;
+
+    // Disk usage bars
+    const disksHtml = disks.map(d => `
+      <div class="backup-disk-row">
+        <div class="backup-disk-header">
+          <span><i class="fa-solid fa-hard-drive"></i> ${escapeHTML(d.label)}</span>
+          <span>${formatBytes(d.usedBytes)} / ${formatBytes(d.totalBytes)} (${d.usedPercent}%)</span>
+        </div>
+        <div class="backup-disk-bar">
+          <div class="backup-disk-fill ${d.usedPercent > 85 ? 'warn' : ''}" style="width: ${Math.min(100, d.usedPercent)}%;"></div>
+        </div>
+      </div>
+    `).join('');
+
+    // 10-Day Matrix Header
+    const dayHeadersHtml = days.map((d, idx) => {
+      const { weekday, dayMonth } = formatShortDayHeader(d);
+      const isToday = idx === days.length - 1;
+      return `<th class="matrix-day-col ${isToday ? 'is-today' : ''}">
+        <div class="matrix-weekday">${escapeHTML(weekday)}</div>
+        <div class="matrix-daymonth">${escapeHTML(dayMonth)}</div>
+      </th>`;
+    }).join('');
+
+    // 10-Day Matrix Rows
+    const matrixRowsHtml = filteredJobs.map(job => {
+      const sysMeta = getSystemMeta(job.systemId);
+      const cellsHtml = (job.timeline || []).map(cell => {
+        let cellClass = 'cell-missing';
+        let iconHtml = '<i class="fa-solid fa-minus"></i>';
+        let subText = '–';
+        if (cell.status === 'success') {
+          cellClass = 'cell-success';
+          iconHtml = '<i class="fa-solid fa-check"></i>';
+          subText = cell.sizeBytes ? formatBytes(cell.sizeBytes) : 'OK';
+        } else if (cell.status === 'rotated') {
+          cellClass = 'cell-cloud';
+          iconHtml = '<i class="fa-solid fa-cloud-arrow-up"></i>';
+          subText = 'Cloud/Log';
+        } else if (cell.status === 'error') {
+          cellClass = 'cell-error';
+          iconHtml = '<i class="fa-solid fa-xmark"></i>';
+          subText = 'Fehler';
+        }
+        const timePart = cell.timestamp ? cell.timestamp.split('T')[1]?.slice(0, 5) || '' : '';
+        const tooltip = `${job.name}\nDatum: ${cell.date}${timePart ? ` (${timePart} Uhr)` : ''}\nGröße: ${formatBytes(cell.sizeBytes)}\nInfo: ${cell.note || ''}`;
+        return `<td class="matrix-status-cell ${cellClass}" title="${escapeHTML(tooltip)}">
+          <div class="matrix-cell-inner">
+            <span class="matrix-cell-icon">${iconHtml}</span>
+            <span class="matrix-cell-size">${escapeHTML(subText)}</span>
+          </div>
+        </td>`;
+      }).join('');
+
+      return `
+        <tr>
+          <td class="matrix-job-col">
+            <div class="matrix-job-info">
+              <span class="matrix-sys-pill" style="color: ${sysMeta.color}; border-color: ${sysMeta.color}44; background: ${sysMeta.color}15;">
+                <i class="fa-solid ${sysMeta.icon}"></i> ${escapeHTML(sysMeta.shortName)}
+              </span>
+              <div class="matrix-job-title">${escapeHTML(job.name)}</div>
+              <div class="matrix-job-schedule"><i class="fa-regular fa-clock"></i> ${escapeHTML(job.schedule)}</div>
+            </div>
+          </td>
+          ${cellsHtml}
+        </tr>
+      `;
+    }).join('');
+
+    // Group filtered jobs by system for visual cards
+    const systemOrder = [
+      { id: 'server-97', title: 'Anwendungs-Server (192.168.100.97)', desc: 'Paperless-ngx, Nextcloud/OwnCloud, n8n, Firefly III, Vaultwarden, Stirling-PDF, OnlyOffice & Portainer' },
+      { id: 'server-251', title: 'Storage- & Backup-Server OMV (192.168.100.251)', desc: 'OpenArchiver, Pocket ID, Homarr, Termix, Disk-2-Mirror, Strato Offsite-Sync & Kopia Google Drive' },
+      { id: 'home-assistant', title: 'Smart Home – Home Assistant (192.168.100.204)', desc: 'Tägliche Voll-Backups (Core, Add-ons, Zigbee & MQTT) auf OMV NAS & Google Drive' },
+      { id: 'strato-vps', title: 'Strato Cloud VPS (82.165.172.224 – Vitrum Pro & Scheibenwischer)', desc: 'Stündliche Kopia-Snapshots, PostgreSQL/SQLite-Dumps & bidirektionaler Offsite-Sync' }
+    ];
+
+    const systemSectionsHtml = systemOrder
+      .filter(sys => activeBackupSystemFilter === 'all' || activeBackupSystemFilter === sys.id)
+      .map(sys => {
+        const sysJobs = filteredJobs.filter(j => j.systemId === sys.id);
+        if (sysJobs.length === 0) return '';
+        const sysMeta = getSystemMeta(sys.id);
+
+        const jobCardsHtml = sysJobs.map(job => {
+          const okDaysCount = (job.timeline || []).filter(t => t.status === 'success' || t.status === 'rotated').length;
+          const totalDaysCount = (job.timeline || []).length || 10;
+          const miniBarsHtml = (job.timeline || []).map(t => {
+            const cls = t.status === 'success' ? 'mini-ok' : (t.status === 'rotated' ? 'mini-cloud' : 'mini-miss');
+            const { dayMonth } = formatShortDayHeader(t.date);
+            return `<div class="backup-mini-day ${cls}" title="${escapeHTML(`${t.date}: ${t.note || ''} (${formatBytes(t.sizeBytes)})`)}">
+              <span class="mini-day-bar"></span>
+              <span class="mini-day-label">${escapeHTML(dayMonth.slice(0, 5))}</span>
+            </div>`;
+          }).join('');
+
+          return `
+            <div class="backup-job-card">
+              <div class="backup-job-card-header">
+                <div>
+                  <div class="backup-job-name">${escapeHTML(job.name)}</div>
+                  <div class="backup-job-schedule"><i class="fa-regular fa-calendar-check"></i> ${escapeHTML(job.schedule)}</div>
+                </div>
+                <span class="backup-job-badge ${job.status === 'healthy' ? 'is-ok' : 'is-warn'}">
+                  <i class="fa-solid ${job.status === 'healthy' ? 'fa-circle-check' : 'fa-triangle-exclamation'}"></i>
+                  ${okDaysCount}/${totalDaysCount} Tage OK
+                </span>
+              </div>
+
+              <div class="backup-job-routes">
+                <div class="backup-route-line">
+                  <span class="route-label">Quelle:</span>
+                  <span class="route-val">${escapeHTML(job.source)}</span>
+                </div>
+                <div class="backup-route-line">
+                  <span class="route-label">Ziel:</span>
+                  <span class="route-val highlight">${escapeHTML(job.target)}</span>
+                </div>
+              </div>
+
+              <div class="backup-mini-timeline">
+                ${miniBarsHtml}
+              </div>
+
+              <div class="backup-job-card-footer">
+                <span><i class="fa-solid fa-clock-rotate-left"></i> Letztes Backup: <strong>${formatDateTimeDE(job.lastBackupAt)}</strong></span>
+                <span class="backup-size-pill"><i class="fa-solid fa-database"></i> ${formatBytes(job.latestSizeBytes)}</span>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        return `
+          <div class="backup-system-section">
+            <div class="backup-system-header" style="border-left: 4px solid ${sysMeta.color};">
+              <div class="backup-system-title-row">
+                <i class="fa-solid ${sysMeta.icon}" style="color: ${sysMeta.color}; font-size: 1.25rem;"></i>
+                <h3>${escapeHTML(sys.title)}</h3>
+                <span class="backup-sys-ip-badge">${escapeHTML(sysMeta.badge)}</span>
+              </div>
+              <p>${escapeHTML(sys.desc)}</p>
+            </div>
+            <div class="backup-jobs-grid">
+              ${jobCardsHtml}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+    // Recent Backup Runs Table (last 10 days)
+    const recentRowsHtml = filteredRuns.slice(0, 45).map(run => {
+      const sysMeta = getSystemMeta(run.systemId);
+      const statusBadge = run.status === 'success'
+        ? `<span class="run-badge run-ok"><i class="fa-solid fa-check"></i> Archiv OK</span>`
+        : `<span class="run-badge run-cloud"><i class="fa-solid fa-cloud"></i> Cloud / Log OK</span>`;
+
+      return `
+        <tr>
+          <td class="run-time-col">${formatDateTimeDE(run.timestamp)}</td>
+          <td>
+            <span class="matrix-sys-pill" style="color: ${sysMeta.color}; border-color: ${sysMeta.color}44; background: ${sysMeta.color}15;">
+              <i class="fa-solid ${sysMeta.icon}"></i> ${escapeHTML(sysMeta.shortName)}
+            </span>
+          </td>
+          <td class="run-job-col">
+            <strong>${escapeHTML(run.jobName)}</strong>
+            <div class="run-sample-file">${escapeHTML(run.sampleFile || '')}</div>
+          </td>
+          <td class="run-target-col">${escapeHTML(run.target || '')}</td>
+          <td class="run-size-col">${formatBytes(run.sizeBytes)}</td>
+          <td>${statusBadge}</td>
+        </tr>
+      `;
+    }).join('');
+
+    backupsContentArea.innerHTML = `
+      <!-- 1. KPI Summary Row -->
+      <div class="backups-kpi-grid">
+        <div class="backup-kpi-card">
+          <div class="kpi-icon" style="background: rgba(16, 185, 129, 0.14); color: #10b981;">
+            <i class="fa-solid fa-shield-check fa-shield-halved"></i>
+          </div>
+          <div class="kpi-info">
+            <span class="kpi-label">Überwachte Backup-Jobs</span>
+            <strong class="kpi-value">${summary.healthyJobs || 0} / ${summary.totalJobs || 0} Aktiv</strong>
+            <span class="kpi-sub">Alle ${summary.totalSystems || 4} Server-Systeme eingebunden</span>
+          </div>
+        </div>
+
+        <div class="backup-kpi-card">
+          <div class="kpi-icon" style="background: rgba(6, 182, 212, 0.14); color: #06b6d4;">
+            <i class="fa-solid fa-calendar-check"></i>
+          </div>
+          <div class="kpi-info">
+            <span class="kpi-label">10-Tage-Erfolgsquote</span>
+            <strong class="kpi-value" style="color: #6ee7b7;">${summary.successRate10d ?? 100}%</strong>
+            <span class="kpi-sub">${summary.successful10dSlots || 0} von ${summary.total10dSlots || 0} Tagessicherungen erfolgreich</span>
+          </div>
+        </div>
+
+        <div class="backup-kpi-card">
+          <div class="kpi-icon" style="background: rgba(139, 92, 246, 0.14); color: #a78bfa;">
+            <i class="fa-solid fa-boxes-stacked"></i>
+          </div>
+          <div class="kpi-info">
+            <span class="kpi-label">Aktuelles Backup-Volumen</span>
+            <strong class="kpi-value">${formatBytes(summary.totalLatestBytes)}</strong>
+            <span class="kpi-sub">Tagessatz (Dumps, Volumes &amp; Snapshots)</span>
+          </div>
+        </div>
+
+        <div class="backup-kpi-card">
+          <div class="kpi-icon" style="background: rgba(59, 130, 246, 0.14); color: #60a5fa;">
+            <i class="fa-solid fa-clock-rotate-left"></i>
+          </div>
+          <div class="kpi-info">
+            <span class="kpi-label">Jüngste Sicherung</span>
+            <strong class="kpi-value" style="font-size: 1.15rem;">${formatDateTimeDE(summary.latestBackupAt)}</strong>
+            <span class="kpi-sub">Automatische Prüfung inkl. E-Mail-Warnung aktiv</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. 3-2-1 Architektur & OMV Storage-Auslastung -->
+      <div class="backups-architecture-panel">
+        <div class="arch-flow-col">
+          <h3 class="panel-section-title"><i class="fa-solid fa-diagram-project"></i> 3-2-1 Backup-Topologie (Live-Datenfluss)</h3>
+          <div class="arch-flow-steps">
+            <div class="arch-step-box">
+              <div class="arch-step-badge">1. Primär-Systeme (Produktiv)</div>
+              <div class="arch-step-items">
+                <span><i class="fa-solid fa-server" style="color:#8b5cf6;"></i> Server .97 (Paperless, Nextcloud, n8n, Firefly)</span>
+                <span><i class="fa-solid fa-hard-drive" style="color:#06b6d4;"></i> OMV .251 (OpenArchiver, Pocket ID, Obsidian)</span>
+                <span><i class="fa-solid fa-house-signal" style="color:#3b82f6;"></i> Home Assistant .204</span>
+                <span><i class="fa-solid fa-cloud" style="color:#10b981;"></i> Strato VPS (Vitrum Pro &amp; Scheibenwischer)</span>
+              </div>
+            </div>
+            <div class="arch-arrow"><i class="fa-solid fa-angles-right"></i></div>
+            <div class="arch-step-box">
+              <div class="arch-step-badge">2. Lokale Backup-Tresore (2 Festplatten)</div>
+              <div class="arch-step-items">
+                <span><i class="fa-solid fa-database" style="color:#6ee7b7;"></i> OMV Disk 1 (Raspi-NAS 7,3 TB)</span>
+                <span><i class="fa-solid fa-clone" style="color:#67e8f9;"></i> OMV Disk 2 (NAS_2 Mirror 2,7 TB)</span>
+                <span><i class="fa-solid fa-box-archive" style="color:#a78bfa;"></i> Lokaler Kopia Pull-Mirror (.251)</span>
+              </div>
+            </div>
+            <div class="arch-arrow"><i class="fa-solid fa-angles-right"></i></div>
+            <div class="arch-step-box">
+              <div class="arch-step-badge">3. Offsite &amp; Cloud-Tresore (Extern)</div>
+              <div class="arch-step-items">
+                <span><i class="fa-brands fa-google-drive" style="color:#fde047;"></i> Google Drive (Kopia verschlüsselt .97 &amp; .251)</span>
+                <span><i class="fa-solid fa-shield-halved" style="color:#6ee7b7;"></i> Strato VPS Offsite-Tresor (via NetBird VPN)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="arch-disks-col">
+          <h3 class="panel-section-title"><i class="fa-solid fa-chart-pie"></i> Backup-Speicherplatz (OMV NAS)</h3>
+          ${disksHtml}
+        </div>
+      </div>
+
+      <!-- 3. System-Filter-Leiste -->
+      <div class="backups-filter-bar">
+        <button type="button" class="backup-filter-pill ${activeBackupSystemFilter === 'all' ? 'active' : ''}" data-sys="all">
+          <i class="fa-solid fa-layer-group"></i> Alle Systeme (${jobs.length})
+        </button>
+        <button type="button" class="backup-filter-pill ${activeBackupSystemFilter === 'server-97' ? 'active' : ''}" data-sys="server-97">
+          <i class="fa-solid fa-server"></i> Server .97 (${countBySystem('server-97')})
+        </button>
+        <button type="button" class="backup-filter-pill ${activeBackupSystemFilter === 'server-251' ? 'active' : ''}" data-sys="server-251">
+          <i class="fa-solid fa-hard-drive"></i> OMV .251 (${countBySystem('server-251')})
+        </button>
+        <button type="button" class="backup-filter-pill ${activeBackupSystemFilter === 'home-assistant' ? 'active' : ''}" data-sys="home-assistant">
+          <i class="fa-solid fa-house-signal"></i> Home Assistant (${countBySystem('home-assistant')})
+        </button>
+        <button type="button" class="backup-filter-pill ${activeBackupSystemFilter === 'strato-vps' ? 'active' : ''}" data-sys="strato-vps">
+          <i class="fa-solid fa-cloud"></i> Strato Cloud VPS (${countBySystem('strato-vps')})
+        </button>
+      </div>
+
+      <!-- 4. Visuelle 10-Tage-Backup-Matrix -->
+      <div class="backups-matrix-card">
+        <div class="matrix-card-header">
+          <div>
+            <h3><i class="fa-solid fa-table-cells"></i> Backups der letzten 10 Tage (Tages-Matrix)</h3>
+            <p>Jedes Feld zeigt den Tagessicherungs-Status und das gesicherte Volumen (Maus über ein Feld bewegen für Details).</p>
+          </div>
+          <div class="matrix-legend">
+            <span><i class="fa-solid fa-square" style="color:#10b981;"></i> Lokales Archiv / Snapshot OK</span>
+            <span><i class="fa-solid fa-square" style="color:#06b6d4;"></i> In Kopia Cloud / Log bestätigt</span>
+            <span><i class="fa-solid fa-square" style="color:#ef4444;"></i> Fehlt / Fehler</span>
+          </div>
+        </div>
+        <div class="matrix-table-wrapper">
+          <table class="backups-matrix-table">
+            <thead>
+              <tr>
+                <th class="matrix-job-col">Backup-Job &amp; Zeitplan</th>
+                ${dayHeadersHtml}
+              </tr>
+            </thead>
+            <tbody>
+              ${matrixRowsHtml}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 5. Detaillierte System-Karten -->
+      <div class="backups-systems-container">
+        ${systemSectionsHtml}
+      </div>
+
+      <!-- 6. Chronologisches Backup-Protokoll der letzten 10 Tage -->
+      <div class="backups-matrix-card" style="margin-top: 2rem;">
+        <div class="matrix-card-header">
+          <div>
+            <h3><i class="fa-solid fa-list-check"></i> Letzte Backup-Läufe &amp; Archive (Letzte 10 Tage)</h3>
+            <p>Chronologische Auflistung der durchgeführten Sicherungen über alle überwachten Systeme.</p>
+          </div>
+        </div>
+        <div class="matrix-table-wrapper">
+          <table class="backups-runs-table">
+            <thead>
+              <tr>
+                <th>Zeitpunkt</th>
+                <th>System</th>
+                <th>Backup-Job &amp; Archiv/Snapshot</th>
+                <th>Zielort</th>
+                <th>Größe</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${recentRowsHtml}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    backupsContentArea.querySelectorAll('.backup-filter-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeBackupSystemFilter = btn.getAttribute('data-sys') || 'all';
+        renderBackupsSubpage(backupsDataCache);
+      });
+    });
+  }
+
+  // ==========================================================================
   // 6. Initialisierung
   // ==========================================================================
   async function init() {
@@ -2223,6 +2762,9 @@ document.addEventListener('DOMContentLoaded', () => {
     populateIconSelect(newCatIconInput); // Befülle das Dropdown in den Einstellungen
     await fetchCategories(); // Zuerst Kategorien laden (wichtig für Formular und Kachelgruppierung)
     await fetchServers();    // Dann Server laden
+    if (window.location.hash === '#backups') {
+      showBackupsPage();
+    }
   }
   
   init();

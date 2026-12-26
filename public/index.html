@@ -65,6 +65,9 @@
         <button id="btn-header-updates" class="btn btn-secondary" title="Auf neue Software-Updates prüfen" data-i18n-title="tooltip_updates">
           <i class="fa-solid fa-box-open"></i> <span data-i18n="btn_updates">Updates prüfen</span>
         </button>
+        <button id="btn-header-backups" class="btn btn-secondary" title="3-2-1 Backup-Status &amp; 10-Tage-Historie öffnen" data-i18n-title="tooltip_backups">
+          <i class="fa-solid fa-shield-halved"></i> <span data-i18n="btn_backups">Backups</span>
+        </button>
         <button id="btn-settings" class="btn btn-secondary" title="Kategorien verwalten" data-i18n-title="tooltip_settings">
           <i class="fa-solid fa-gear"></i> <span data-i18n="btn_settings">Einstellungen</span>
         </button>
@@ -83,6 +86,38 @@
         <!-- Kacheln werden dynamisch via JS eingefügt -->
         <div class="loading-state">
           <i class="fa-solid fa-circle-notch fa-spin"></i> <span data-i18n="loading_servers">Lade Server...</span>
+        </div>
+      </div>
+
+      <!-- Unterseite: 3-2-1 Backup-Center & 10-Tage-Historie -->
+      <div class="backups-subpage" id="backups-view" style="display: none;">
+        <div class="backups-subpage-header">
+          <div class="backups-title-group">
+            <button type="button" class="btn btn-secondary btn-back-dashboard" id="btn-back-dashboard">
+              <i class="fa-solid fa-arrow-left"></i> <span data-i18n="backups_back_btn">Zurück zum Dashboard</span>
+            </button>
+            <div>
+              <h2 class="backups-main-title">
+                <i class="fa-solid fa-shield-halved" style="color: var(--color-online);"></i>
+                <span data-i18n="backups_page_title">3-2-1 Backup-Center &amp; 10-Tage-Übersicht</span>
+              </h2>
+              <p class="backups-subtitle" data-i18n="backups_page_subtitle">
+                Visuelle Überwachung aller Backups auf Server .97, OMV .251, Home Assistant (.204) &amp; Strato Cloud VPS
+              </p>
+            </div>
+          </div>
+          <div class="backups-header-actions">
+            <span class="backups-last-updated" id="backups-generated-at"></span>
+            <button type="button" class="btn btn-primary" id="btn-refresh-backups">
+              <i class="fa-solid fa-arrows-rotate"></i> <span data-i18n="backups_refresh_btn">Backups aktualisieren</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="backups-content-area">
+          <div class="loading-state">
+            <i class="fa-solid fa-circle-notch fa-spin"></i> <span>Lade Backup-Historie der letzten 10 Tage...</span>
+          </div>
         </div>
       </div>
     </main>

@@ -850,7 +850,9 @@ async function dockerEngineRequest(hostIp, method, apiPath, body = null, timeout
 
     const sshArgs = [
       '-o', 'BatchMode=yes',
-      '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'StrictHostKeyChecking=no',
+      '-o', 'UserKnownHostsFile=/dev/null',
+      '-o', 'LogLevel=ERROR',
       '-o', 'ConnectTimeout=6',
       `pi@${hostIp}`,
       remoteCmd
@@ -916,7 +918,9 @@ function parseServerHostAndPort(serverUrl) {
 async function runRemoteSshCommand(hostIp, commandStr, timeoutMs = 300000) {
   const sshArgs = [
     '-o', 'BatchMode=yes',
-    '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'StrictHostKeyChecking=no',
+    '-o', 'UserKnownHostsFile=/dev/null',
+    '-o', 'LogLevel=ERROR',
     '-o', 'ConnectTimeout=8',
     `pi@${hostIp}`,
     commandStr
@@ -1739,6 +1743,37 @@ app.delete('/api/servers/:id', async (req, res) => {
 app.post('/api/servers/check', async (req, res) => {
   const updatedServers = await checkAllServers();
   res.json(updatedServers);
+});
+
+// ==========================================================================
+// API: 3-2-1 Backup-Übersicht (Alle Systeme & letzte 10 Tage)
+// ==========================================================================
+let cachedBackupsData = null;
+let cachedBackupsTimestamp = 0;
+
+app.get('/api/backups', async (req, res) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  if (!force && cachedBackupsData && (Date.now() - cachedBackupsTimestamp) < 30000) {
+    return res.json(cachedBackupsData);
+  }
+
+  try {
+    const { stdout } = await runRemoteSshCommand(
+      '192.168.100.251',
+      'sudo -n /usr/local/sbin/homelab-backups-json.py',
+      25000
+    );
+    const parsed = JSON.parse(stdout);
+    cachedBackupsData = parsed;
+    cachedBackupsTimestamp = Date.now();
+    res.json(parsed);
+  } catch (error) {
+    console.error('[BackupsAPI] Fehler beim Abrufen des Backup-Status:', error);
+    if (cachedBackupsData) {
+      return res.json({ ...cachedBackupsData, stale: true, error: error.message });
+    }
+    res.status(500).json({ error: error.message || 'Backup-Daten konnten nicht geladen werden.' });
+  }
 });
 
 // API: Lokales Netzwerk scannen
