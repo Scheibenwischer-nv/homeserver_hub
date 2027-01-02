@@ -721,6 +721,10 @@ const KNOWN_GITHUB_REPOS = [
   { keywords: ['stirling-pdf', 'stirling', 'sterling'], repo: 'Stirling-Tools/Stirling-PDF', label: 'Stirling-PDF' },
   { keywords: ['n8n'], repo: 'n8n-io/n8n', label: 'n8n' },
   { keywords: ['portainer'], repo: 'portainer/portainer', label: 'Portainer' },
+  { keywords: ['paperless-ai', 'paperless ai'], repo: 'clusterzx/paperless-ai', label: 'Paperless-AI' },
+  { keywords: ['paperless'], repo: 'paperless-ngx/paperless-ngx', label: 'Paperless-ngx' },
+  { keywords: ['firefly iii - importer', 'firefly importer', 'data-importer'], repo: 'firefly-iii/data-importer', label: 'Firefly III Data Importer' },
+  { keywords: ['firefly'], repo: 'firefly-iii/firefly-iii', label: 'Firefly III' },
   { keywords: ['seafile'], repo: 'haiwen/seafile', label: 'Seafile' },
   { keywords: ['openmediavault', 'open media vault', 'omv'], repo: 'openmediavault/openmediavault', label: 'openmediavault' },
   { keywords: ['open archiver', 'openarchiver'], repo: 'LogicLabs-OU/OpenArchiver', label: 'Open Archiver' },
@@ -735,6 +739,7 @@ const KNOWN_GITHUB_REPOS = [
   { keywords: ['plex'], repo: 'plexinc/pms-docker', label: 'Plex Media Server' },
   { keywords: ['immich'], repo: 'immich-app/immich', label: 'Immich' },
   { keywords: ['vaultwarden'], repo: 'dani-garcia/vaultwarden', label: 'Vaultwarden' },
+  { keywords: ['termix'], repo: 'lukegus/termix', label: 'Termix' },
   { keywords: ['uptime kuma', 'uptime-kuma'], repo: 'louislam/uptime-kuma', label: 'Uptime Kuma' },
   { keywords: ['traefik'], repo: 'traefik/traefik', label: 'Traefik' },
   { keywords: ['nginx proxy manager', 'nginx strato', 'npm'], repo: 'NginxProxyManager/nginx-proxy-manager', label: 'Nginx Proxy Manager' },
@@ -752,13 +757,17 @@ const KNOWN_GITHUB_REPOS = [
 
 function isServerExcludedFromUpdates(server) {
   if (!server) return true;
-  if (server.ignoreUpdates) return true;
-  const lower = (server.name || '').toLowerCase();
-  // Paperless ist strikt vom Update gesperrt (Ausnahme: "Portainer (Paperless)" meint Portainer)
-  if (lower.includes('paperless') && !lower.includes('portainer')) {
-    return true;
-  }
-  return false;
+  return Boolean(server.ignoreUpdates);
+}
+
+function normalizeVersionString(ver) {
+  if (!ver || typeof ver !== 'string') return '';
+  return ver
+    .trim()
+    .toLowerCase()
+    .replace(/^n8n@/i, '')
+    .replace(/^release-/i, '')
+    .replace(/^v(?=\d)/i, '');
 }
 
 // ==========================================================================
@@ -901,13 +910,36 @@ async function listContainersOnHost(hostIp) {
   }
 }
 
-function parseServerHostAndPort(serverUrl) {
+function parseServerHostAndPort(serverUrl, serverName = '') {
   try {
     let raw = (serverUrl || '').trim();
     if (!/^https?:\/\//i.test(raw)) {
       raw = `http://${raw}`;
     }
     const u = new URL(raw);
+    const hostLower = (u.hostname || '').toLowerCase();
+    const nameLower = (serverName || '').toLowerCase();
+
+    // Bekannte Reverse-Proxy-Domains (*.vitrum-pro.site) den lokalen Docker-Hosts zuordnen
+    if (hostLower === 'paperless.vitrum-pro.site') {
+      return { hostIp: '192.168.100.97', port: 8010 };
+    }
+    if (hostLower === 'nextcloud.vitrum-pro.site') {
+      return { hostIp: '192.168.100.97', port: 8095 };
+    }
+    if (hostLower === 'vault.vitrum-pro.site') {
+      return { hostIp: '192.168.100.97', port: 8222 };
+    }
+    if (hostLower === 'termix.vitrum-pro.site') {
+      return { hostIp: '192.168.100.251', port: 8080 };
+    }
+    if (hostLower === 'id.vitrum-pro.site') {
+      return { hostIp: '192.168.100.251', port: 1411 };
+    }
+    if (hostLower === 'archiver.vitrum-pro.site' || nameLower.includes('openarchiver')) {
+      return { hostIp: '192.168.100.251', port: 3000 };
+    }
+
     const port = u.port ? parseInt(u.port, 10) : (u.protocol === 'https:' ? 443 : 80);
     return { hostIp: u.hostname, port };
   } catch {
@@ -936,8 +968,7 @@ async function runRemoteSshCommand(hostIp, commandStr, timeoutMs = 300000) {
 function matchContainerFromList(server, containers, hostIp, port) {
   const sName = (server.name || '').toLowerCase();
 
-  // Sicherheits-Sperre: Niemals Paperless-Container als updatebar zurückgeben!
-  if (isServerExcludedFromUpdates(server) || sName.includes('paperless')) {
+  if (isServerExcludedFromUpdates(server)) {
     return null;
   }
 
@@ -950,7 +981,8 @@ function matchContainerFromList(server, containers, hostIp, port) {
       containerId: 'photoprism-app',
       containerName: 'photoprism-app (Podman)',
       image: 'docker.io/photoprism/photoprism:latest',
-      imageId: 'podman-photoprism-latest'
+      imageId: 'podman-photoprism-latest',
+      detectedVersion: null
     };
   }
 
@@ -965,6 +997,9 @@ function matchContainerFromList(server, containers, hostIp, port) {
   if (!found) {
     found = containers.find(c => {
       const cNames = (c.Names || []).map(n => n.replace(/^\//, '').toLowerCase());
+      if (sName.includes('paperless') && !sName.includes('portainer') && !sName.includes('ai')) {
+        return cNames.some(n => n.includes('paperless-ngx-webserver'));
+      }
       if (sName.includes('n8n')) return cNames.includes('n8n');
       if (sName.includes('stirling') || sName.includes('sterling')) return cNames.some(n => n.includes('stirling'));
       if (sName.includes('onlyoffice')) return cNames.some(n => n.includes('onlyoffice'));
@@ -972,6 +1007,10 @@ function matchContainerFromList(server, containers, hostIp, port) {
       if (sName.includes('portainer')) return cNames.some(n => n.includes('portainer'));
       if (sName.includes('openarchiver') || sName.includes('open archiver')) return cNames.some(n => n === 'open-archiver');
       if (sName.includes('kopia')) return cNames.some(n => n.includes('kopia'));
+      if (sName.includes('vaultwarden')) return cNames.some(n => n.includes('vaultwarden'));
+      if (sName.includes('termix')) return cNames.some(n => n.includes('termix'));
+      if (sName.includes('firefly') && sName.includes('importer')) return cNames.some(n => n.includes('firefly-iii-importer'));
+      if (sName.includes('firefly')) return cNames.some(n => n.includes('firefly-iii-core'));
       return false;
     });
   }
@@ -980,10 +1019,10 @@ function matchContainerFromList(server, containers, hostIp, port) {
 
   const rawName = (found.Names && found.Names[0]) ? found.Names[0] : '';
   const cleanName = rawName.replace(/^\//, '');
-
-  // Sicherheits-Sperre: Niemals Paperless-Container als updatebar zurückgeben!
-  if (/paperless/i.test(cleanName) || /paperless/i.test(found.Image || '')) {
-    return null;
+  let detectedVersion = (found.Labels && found.Labels['org.opencontainers.image.version']) || null;
+  // Statische Basis-Image-Labels (wie Ubuntu 24.04 bei OnlyOffice oder 3.0.0 bei Stirling-PDF) ausfiltern
+  if (cleanName.includes('onlyoffice') || cleanName.includes('stirling')) {
+    detectedVersion = null;
   }
 
   return {
@@ -991,7 +1030,8 @@ function matchContainerFromList(server, containers, hostIp, port) {
     containerId: found.Id,
     containerName: cleanName,
     image: found.Image,
-    imageId: found.ImageID
+    imageId: found.ImageID,
+    detectedVersion
   };
 }
 
@@ -1183,7 +1223,7 @@ async function checkWeeklyServerUpdates(forceTelegramReport = false) {
 
     // Prüfen, ob für diesen Server ein verwaltbarer Docker-Container existiert
     let containerInfo = null;
-    const { hostIp, port } = parseServerHostAndPort(server.url);
+    const { hostIp, port } = parseServerHostAndPort(server.url, server.name);
     if (hostIp && (LOCAL_DOCKER_IPS.has(hostIp) || REMOTE_SSH_DOCKER_IPS.has(hostIp))) {
       let containers = hostContainersCache.get(hostIp);
       if (containers === undefined) {
@@ -1195,11 +1235,28 @@ async function checkWeeklyServerUpdates(forceTelegramReport = false) {
 
     if (releaseInfo) {
       const previousVersion = server.lastKnownRelease || null;
-      const isInstalledLatest = Boolean(
-        server.installedVersion && server.installedVersion === releaseInfo.version
-      );
-      const isNew = !isInstalledLatest && previousVersion !== null && previousVersion !== releaseInfo.version;
-      if (isNew) {
+      const detectedContainerVer = containerInfo && containerInfo.detectedVersion ? containerInfo.detectedVersion : null;
+      // Für Paperless & Container mit gültigem Versions-Label oder gespeichertem installedVersion:
+      // Wenn server.installedVersion gesetzt ist, hat dieses Vorrang (da z. B. manche Images wie stirling-pdf statische OCI-Labels haben)
+      const effectiveInstalledVer = server.installedVersion || detectedContainerVer || null;
+
+      const normRelease = normalizeVersionString(releaseInfo.version);
+      const normInstalled = normalizeVersionString(effectiveInstalledVer);
+      const normPrev = normalizeVersionString(previousVersion);
+
+      let isInstalledLatest = false;
+      let hasUpdate = false;
+
+      if (normInstalled) {
+        isInstalledLatest = (normInstalled === normRelease);
+        hasUpdate = !isInstalledLatest;
+      } else if (normPrev) {
+        hasUpdate = (normPrev !== normRelease);
+        isInstalledLatest = !hasUpdate;
+      }
+
+      const isNew = hasUpdate;
+      if (hasUpdate) {
         newUpdatesCount++;
       }
 
@@ -1213,8 +1270,9 @@ async function checkWeeklyServerUpdates(forceTelegramReport = false) {
         repoLabel: matched.label,
         repo: matched.repo,
         version: releaseInfo.version,
-        previousVersion,
+        previousVersion: effectiveInstalledVer || previousVersion,
         isNew,
+        hasUpdate,
         isInstalledLatest,
         url: releaseInfo.url,
         publishedAt: releaseInfo.publishedAt || null,
@@ -1226,7 +1284,7 @@ async function checkWeeklyServerUpdates(forceTelegramReport = false) {
         rollbackAvailable: Boolean(server.rollbackAvailable && (server.rollbackImageId || server.rollbackImageTag)),
         rollbackVersion: server.rollbackVersion || null,
         rollbackSavedAt: server.rollbackSavedAt || null,
-        installedVersion: server.installedVersion || null
+        installedVersion: effectiveInstalledVer
       });
     }
   }
@@ -1362,7 +1420,7 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
       return res.status(403).json({ error: 'Dieser Server (z. B. Paperless) ist vom Update gesperrt!' });
     }
 
-    const { hostIp, port } = parseServerHostAndPort(server.url);
+    const { hostIp, port } = parseServerHostAndPort(server.url, server.name);
     if (!hostIp || (!LOCAL_DOCKER_IPS.has(hostIp) && !REMOTE_SSH_DOCKER_IPS.has(hostIp))) {
       return res.status(400).json({ error: 'Für diesen Server ist kein unterstützter Docker-Host hinterlegt.' });
     }
@@ -1424,7 +1482,11 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
       );
 
       // 3. Neues Image von der Registry pullen (während der alte Container noch weiterläuft!)
-      const { repo, tag } = splitImageRepoTag(configuredImage);
+      let pullImage = configuredImage;
+      if (configuredImage.startsWith('paperless-ngx-erechnung')) {
+        pullImage = 'ghcr.io/paperless-ngx/paperless-ngx:latest';
+      }
+      const { repo, tag } = splitImageRepoTag(pullImage);
       console.log(`[ContainerUpdate] Lade neuestes Image ${repo}:${tag} auf ${hostIp} herunter...`);
       await dockerEngineRequest(
         hostIp,
@@ -1433,6 +1495,15 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
         null,
         300000 // 5 Minuten Timeout für große Images
       );
+
+      if (pullImage !== configuredImage) {
+        const targetParts = splitImageRepoTag(configuredImage);
+        await dockerEngineRequest(
+          hostIp,
+          'POST',
+          `/images/${encodeURIComponent(pullImage)}/tag?repo=${encodeURIComponent(targetParts.repo)}&tag=${encodeURIComponent(targetParts.tag)}`
+        );
+      }
 
       // 4. Container mit dem neuen Image neu erstellen & starten
       console.log(`[ContainerUpdate] Starte Container "${cleanName}" mit neuem Image neu...`);
@@ -1458,6 +1529,19 @@ app.post('/api/servers/:id/update-container', async (req, res) => {
     }
     targetServer.installedVersion = latestGithubVersion || targetServer.lastKnownRelease || 'Aktuell';
     targetServer.lastUpdatedAt = new Date().toISOString();
+
+    // Falls derselbe Dienst mehrfach als Kachel angelegt ist (z. B. mit/ohne Slash), alle passenden Einträge synchron halten
+    if (matchedRepo) {
+      for (const s of freshServers) {
+        const sRepo = matchGithubRepo(s.name);
+        const sHost = parseServerHostAndPort(s.url, s.name).hostIp;
+        if (s.id !== targetServer.id && sRepo && sRepo.repo === matchedRepo.repo && sHost === hostIp) {
+          s.installedVersion = targetServer.installedVersion;
+          s.lastKnownRelease = targetServer.lastKnownRelease;
+          s.lastUpdatedAt = targetServer.lastUpdatedAt;
+        }
+      }
+    }
 
     await writeServers(freshServers);
     setTimeout(() => activeMaintenanceMap.delete(id), 15000);
@@ -1497,7 +1581,7 @@ app.post('/api/servers/:id/rollback-container', async (req, res) => {
       return res.status(400).json({ error: 'Für diesen Server ist noch kein Rollback-Snapshot vorhanden.' });
     }
 
-    const { hostIp, port } = parseServerHostAndPort(server.url);
+    const { hostIp, port } = parseServerHostAndPort(server.url, server.name);
     const targetHostIp = server.rollbackHostIp || hostIp;
     const containers = await listContainersOnHost(targetHostIp);
     const matchedContainer = matchContainerFromList(server, containers, targetHostIp, port);

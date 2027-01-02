@@ -1326,7 +1326,7 @@ document.addEventListener('DOMContentLoaded', () => {
     inputUrl.value = server.url;
     inputCategory.value = server.category;
     if (inputIgnoreUpdates) {
-      inputIgnoreUpdates.checked = !!server.ignoreUpdates || /paperless/i.test(server.name || '');
+      inputIgnoreUpdates.checked = !!server.ignoreUpdates;
     }
 
     serverDialog.showModal();
@@ -1716,43 +1716,43 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function renderUpdatesResults(results, excludedServers) {
+  function renderUpdatesResults(results, _excludedServers) {
     updatesResultsArea.innerHTML = '';
 
-    if (results.length === 0 && excludedServers.length === 0) {
+    // Nur Dienste filtern, für die tatsächlich ein Update vorliegt (und Duplikate zusammenfassen)
+    const seenKeys = new Set();
+    const onlyUpdates = (results || []).filter(item => {
+      const needsUpdate = item.hasUpdate === true || (item.isNew && !item.isInstalledLatest);
+      if (!needsUpdate) return false;
+      const dedupKey = `${item.repo || item.serverName}|${item.containerName || item.hostIp || ''}`;
+      if (seenKeys.has(dedupKey)) return false;
+      seenKeys.add(dedupKey);
+      return true;
+    });
+
+    if (onlyUpdates.length === 0) {
       updatesResultsArea.innerHTML = `
-        <div class="scan-info-text">
-          <i class="fa-solid fa-box-open" style="font-size: 2rem; color: var(--text-dimmed); margin-bottom: 0.75rem;"></i>
-          <p>${translate('updates_empty_text')}</p>
+        <div class="scan-info-text" style="padding: 2.2rem 1rem;">
+          <i class="fa-solid fa-circle-check" style="font-size: 2.4rem; color: var(--color-online); margin-bottom: 0.75rem;"></i>
+          <p style="font-weight: 600; color: #fff; margin-bottom: 0.25rem;">Alle Dienste sind auf dem neuesten Stand!</p>
+          <p style="font-size: 0.85rem; color: var(--text-dimmed);">Aktuell sind keine offenen Updates verfügbar.</p>
         </div>
       `;
       return;
     }
 
-    // 1. Geprüfte GitHub-Dienste sortieren (Offene Container-Updates zuerst, dann bereits aktualisierte Container, dann externe Dienste)
-    const sortedResults = [...results].sort((a, b) => {
-      const aNeedsUpdate = a.canUpdateContainer && !a.isInstalledLatest;
-      const bNeedsUpdate = b.canUpdateContainer && !b.isInstalledLatest;
-      if (aNeedsUpdate !== bNeedsUpdate) return aNeedsUpdate ? -1 : 1;
-      if (a.isNew !== b.isNew) return a.isNew ? -1 : 1;
+    // Offene Container-Updates zuerst sortieren
+    const sortedResults = [...onlyUpdates].sort((a, b) => {
       if (a.canUpdateContainer !== b.canUpdateContainer) return a.canUpdateContainer ? -1 : 1;
       return (a.serverName || '').localeCompare(b.serverName || '');
     });
 
     sortedResults.forEach(item => {
-      const isAlreadyInstalled = Boolean(item.isInstalledLatest);
       const row = document.createElement('div');
-      row.className = `update-result-row ${item.isNew && !isAlreadyInstalled ? 'is-new-update' : ''} ${isAlreadyInstalled ? 'is-installed-latest' : ''}`;
+      row.className = 'update-result-row is-new-update';
 
-      let badgeClass = 'up-to-date';
-      let badgeLabel = translate('updates_badge_current');
-      if (isAlreadyInstalled) {
-        badgeClass = 'installed-latest';
-        badgeLabel = translate('updates_badge_installed');
-      } else if (item.isNew) {
-        badgeClass = 'new-release';
-        badgeLabel = translate('updates_badge_new');
-      }
+      const badgeClass = 'new-release';
+      const badgeLabel = translate('updates_badge_new');
 
       const containerMetaHtml = item.canUpdateContainer
         ? `<div class="update-container-meta">
@@ -1763,18 +1763,11 @@ document.addEventListener('DOMContentLoaded', () => {
              <span><i class="fa-solid fa-globe"></i> Externer Dienst (Nur Release-Info)</span>
            </div>`;
 
-      let updateBtnHtml = '';
-      if (item.canUpdateContainer) {
-        if (isAlreadyInstalled) {
-          updateBtnHtml = `<span class="btn-already-updated">
-             <i class="fa-solid fa-circle-check"></i> <span>${translate('updates_btn_already_updated')}</span>
-           </span>`;
-        } else {
-          updateBtnHtml = `<button type="button" class="btn-update-container" data-server-id="${escapeHTML(item.serverId)}" data-server-name="${escapeHTML(item.serverName)}" data-container-name="${escapeHTML(item.containerName)}">
+      const updateBtnHtml = item.canUpdateContainer
+        ? `<button type="button" class="btn-update-container" data-server-id="${escapeHTML(item.serverId)}" data-server-name="${escapeHTML(item.serverName)}" data-container-name="${escapeHTML(item.containerName)}">
              <i class="fa-solid fa-download"></i> <span>${translate('updates_btn_start_update')}</span>
-           </button>`;
-        }
-      }
+           </button>`
+        : '';
 
       const rollbackBtnHtml = (item.canUpdateContainer && item.rollbackAvailable)
         ? `<button type="button" class="btn-rollback-container" data-server-id="${escapeHTML(item.serverId)}" data-server-name="${escapeHTML(item.serverName)}" data-container-name="${escapeHTML(item.containerName)}" title="${escapeHTML(item.rollbackVersion || '')}">
@@ -1792,7 +1785,7 @@ document.addEventListener('DOMContentLoaded', () => {
               <div class="update-row-name">${escapeHTML(item.serverName)}</div>
               <div class="update-row-repo">
                 ${escapeHTML(item.repo || item.repoLabel || '')}
-                ${item.previousVersion && item.previousVersion !== item.version ? ` • Vorher: ${escapeHTML(item.previousVersion)}` : ''}
+                ${item.previousVersion && item.previousVersion !== item.version ? ` • Aktuell: ${escapeHTML(item.previousVersion)}` : ''}
               </div>
             </div>
           </div>
@@ -1823,31 +1816,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (rollbackBtn) {
         rollbackBtn.addEventListener('click', () => handleContainerRollback(item, rollbackBtn));
       }
-
-      updatesResultsArea.appendChild(row);
-    });
-
-    // 2. Ausgeschlossene Dienste (wie Paperless) transparent auflisten
-    excludedServers.forEach(item => {
-      const row = document.createElement('div');
-      row.className = 'update-result-row is-excluded';
-
-      row.innerHTML = `
-        <div class="update-row-header">
-          <div class="update-row-main">
-            <div class="scan-result-icon" style="background: rgba(245, 158, 11, 0.1); color: #fcd34d;">
-              <i class="fa-solid fa-shield-halved"></i>
-            </div>
-            <div class="update-row-title-group">
-              <div class="update-row-name">${escapeHTML(item.serverName)}</div>
-              <div class="update-row-repo">Updates für diesen Dienst sind dauerhaft gesperrt</div>
-            </div>
-          </div>
-          <div class="update-row-badges">
-            <span class="update-status-badge excluded">${translate('updates_badge_excluded')}</span>
-          </div>
-        </div>
-      `;
 
       updatesResultsArea.appendChild(row);
     });
